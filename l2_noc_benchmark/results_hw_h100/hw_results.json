@@ -1,0 +1,165 @@
+{
+  "device": {
+    "name": "NVIDIA H100 80GB HBM3",
+    "sm_count": 132,
+    "l2_bytes": 52428800,
+    "clock_khz": 1980000,
+    "mem_clock_khz": 2619000,
+    "bus_width_bits": 5120,
+    "cc_major": 9,
+    "cc_minor": 0
+  },
+  "clock": {
+    "cycles": 5800336,
+    "median_ms": 2.929376,
+    "est_sm_mhz": 1980.06
+  },
+  "results_16mib": [
+    {
+      "case": "l2_ldg_read",
+      "mode": "hw",
+      "blocks": 528,
+      "threads": 256,
+      "working_set_bytes": 16777216,
+      "total_bytes": 2214592512,
+      "median_ms": 0.261184,
+      "bw_gbps": 8479.05,
+      "bw_tbps": 8.4791,
+      "checksum": 3747712000
+    },
+    {
+      "case": "l2_ldg_write",
+      "mode": "hw",
+      "blocks": 528,
+      "threads": 256,
+      "working_set_bytes": 16777216,
+      "total_bytes": 2214592512,
+      "median_ms": 0.54768,
+      "bw_gbps": 4043.59,
+      "bw_tbps": 4.0436,
+      "checksum": 0
+    },
+    {
+      "case": "l2_ldg_rw",
+      "mode": "hw",
+      "blocks": 528,
+      "threads": 256,
+      "working_set_bytes": 16777216,
+      "total_bytes": 2214592512,
+      "median_ms": 0.357696,
+      "bw_gbps": 6191.27,
+      "bw_tbps": 6.1913,
+      "checksum": 2081547932
+    },
+    {
+      "case": "l2_cpasync_read",
+      "mode": "hw",
+      "blocks": 528,
+      "threads": 128,
+      "working_set_bytes": 16777216,
+      "total_bytes": 553648128,
+      "median_ms": 0.07952,
+      "bw_gbps": 6962.38,
+      "bw_tbps": 6.9624,
+      "checksum": 2168
+    },
+    {
+      "case": "l2_tma_read",
+      "mode": "hw",
+      "blocks": 528,
+      "threads": 32,
+      "working_set_bytes": 16777216,
+      "total_bytes": 553648128,
+      "median_ms": 0.082016,
+      "bw_gbps": 6750.49,
+      "bw_tbps": 6.7505,
+      "checksum": 0
+    },
+    {
+      "case": "l2_tma_reuse",
+      "mode": "hw",
+      "blocks": 528,
+      "threads": 32,
+      "working_set_bytes": 1048576,
+      "total_bytes": 553648128,
+      "median_ms": 0.067136,
+      "bw_gbps": 8246.67,
+      "bw_tbps": 8.2467,
+      "checksum": 24
+    },
+    {
+      "case": "noc_broadcast_read",
+      "mode": "hw",
+      "blocks": 528,
+      "threads": 256,
+      "working_set_bytes": 262144,
+      "total_bytes": 2214592512,
+      "median_ms": 0.1624,
+      "bw_gbps": 13636.65,
+      "bw_tbps": 13.6367,
+      "checksum": 4045179904
+    },
+    {
+      "case": "noc_strided_read",
+      "mode": "hw",
+      "blocks": 528,
+      "threads": 256,
+      "working_set_bytes": 16777216,
+      "total_bytes": 2214592512,
+      "median_ms": 0.23936,
+      "bw_gbps": 9252.14,
+      "bw_tbps": 9.2521,
+      "checksum": 4037035433
+    },
+    {
+      "case": "hbm_cold_read",
+      "mode": "hw",
+      "blocks": 2112,
+      "threads": 256,
+      "working_set_bytes": 268435456,
+      "total_bytes": 207618048,
+      "median_ms": 0.07808,
+      "bw_gbps": 2659.04,
+      "bw_tbps": 2.659,
+      "checksum": 1932093768
+    }
+  ],
+  "results_32mib": [
+    {
+      "case": "l2_ldg_read",
+      "mode": "hw",
+      "blocks": 528,
+      "threads": 256,
+      "working_set_bytes": 33554432,
+      "total_bytes": 2214592512,
+      "median_ms": 0.28976,
+      "bw_gbps": 7642.85,
+      "bw_tbps": 7.6429,
+      "checksum": 1507953664
+    },
+    {
+      "case": "l2_cpasync_read",
+      "mode": "hw",
+      "blocks": 528,
+      "threads": 128,
+      "working_set_bytes": 33554432,
+      "total_bytes": 553648128,
+      "median_ms": 0.079008,
+      "bw_gbps": 7007.49,
+      "bw_tbps": 7.0075,
+      "checksum": 2312210559
+    },
+    {
+      "case": "l2_tma_read",
+      "mode": "hw",
+      "blocks": 528,
+      "threads": 32,
+      "working_set_bytes": 33554432,
+      "total_bytes": 553648128,
+      "median_ms": 0.079456,
+      "bw_gbps": 6967.98,
+      "bw_tbps": 6.968,
+      "checksum": 2077663232
+    }
+  ]
+}

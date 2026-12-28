@@ -1,0 +1,1256 @@
+diff --git a/configs/SM90_H100/gpgpusim.config b/configs/SM90_H100/gpgpusim.config
+index cde8dd6778711f9603f95885306d4ec2efe3ed58..96952ddda3260bcaf273b4526631653e163b8b7d 100644
+--- a/configs/SM90_H100/gpgpusim.config
++++ b/configs/SM90_H100/gpgpusim.config
+@@ -8,7 +8,8 @@
+ -gpgpu_heap_size_limit 8388608
+ -gpgpu_runtime_sync_depth_limit 2
+ -gpgpu_runtime_pending_launch_count_limit 2048
+--gpgpu_kernel_launch_latency 5500
++# CUDA graph replay: round(1.0112 us * 1830 MHz) - 9 empty-kernel cycles.
++-gpgpu_kernel_launch_latency 1841
+ -gpgpu_TB_launch_latency 0
+ -gpgpu_max_concurrent_kernel 128
+ 
+@@ -28,7 +29,10 @@
+ 
+ # clock domains
+ #-gpgpu_clock_domains <Core Clock>:<Interconnect Clock>:<L2 Clock>:<DRAM Clock>
+--gpgpu_clock_domains 1500:1700:1700:2617
++# Measured SM and memory clocks. ICNT/L2 model two 32 B sector slots
++# per SM cycle, not measured physical oscillators. One slot per SM caps
++# TMA at 7.73 TB/s vs 10.56 TB/s of tiled reads in the compute anchor.
++-gpgpu_clock_domains 1830:3660:3660:2619
+ 
+ # shader core pipeline config
+ -gpgpu_shader_registers 65536
+@@ -50,14 +54,19 @@
+ -gpgpu_num_tensor_core_units 4
+ -gpgpu_num_tma_units 1
+ -gpgpu_num_cp_async_units 1
++# Ordinary LDGSTS shares the regular load path's 32 B/SM/cycle return
++# budget (7.73 TB/s aggregate, versus 7.24 TB/s measured cached reads).
++# Requests may bundle sectors. TMA has its own bulk transfer path below.
+ -gpgpu_cp_async_max_inflight 256
+--gpgpu_cp_async_request_width 4
+--gpgpu_cp_async_response_width 4
++-gpgpu_cp_async_request_width 1
++-gpgpu_cp_async_response_width 1
+ -gpgpu_cp_async_request_granularity 128
+ -gpgpu_cp_async_wait_release_latency 5
+ # Max in-flight TMA mem_fetch requests per SM (0=unlimited)
+ -gpgpu_tma_max_inflight 384
+ -gpgpu_tma_tx_quota 48
++# A 128 B request returns four independent sectors, up to two per cycle.
++-gpgpu_tma_response_width 2
+ # Coalesce eligible TMA sectors into 128-byte requests.
+ -gpgpu_tma_request_granularity 128
+ # TMA OOB policy from H100 reverse engineering:
+@@ -72,7 +81,9 @@
+ -gpgpu_mbarrier_trywait_latency 32
+ 
+ # Instruction latencies and initiation intervals
+--ptx_opcode_latency_int 4,4,4,4,21,14
++# Execution stage only: the scoreboard adds four cycles to dependent
++# INT instructions. A 4096-IMAD chain takes 11.22 us including launch.
++-ptx_opcode_latency_int 1,1,1,1,21,14
+ -ptx_opcode_initiation_int 1,1,1,1,2,4
+ -ptx_opcode_latency_fp 4,4,4,4,39
+ -ptx_opcode_initiation_fp 1,1,1,1,2
+@@ -166,7 +177,9 @@
+ -gpgpu_cache:dl2 S:128:128:20,L:B:m:L:P,A:512:96,32:0,64
+ -gpgpu_cache:dl2_texture_only 0
+ -gpgpu_dram_partition_queues 64:64:64:64
+--gpgpu_perf_sim_memcpy 1
++# Cache residency comes from the warmup kernel, not the host input copy.
++-gpgpu_perf_sim_memcpy 0
++-gpgpu_flush_l2_cache 0
+ -gpgpu_memory_partition_indexing 2
+ 
+ # 128 KB Inst.
+@@ -190,14 +203,16 @@
+ -icnt_use_voq 1
+ 
+ # memory partition latency config
+--gpgpu_l2_rop_latency 260
++# Effective core-cycle delays for the fixed-work, varying-CTA L2 sweep.
++-gpgpu_l2_rop_latency 128
+ # Coarse H100 L2 locality model: split SMs and L2 subpartitions into two
+ # contiguous partitions. Requests from an SM to the other partition pay the
+ # far-L2 fabric latency charge.
+ -gpgpu_l2_partition_count 2
+--gpgpu_l2_partition_extra_latency 150
++-gpgpu_l2_partition_extra_latency 48
+ # 一个内存请求从 L2→DRAM 队列出来之后，在真正允许进入详细 DRAM 模型之前，需要额外经历的固定延迟
+--dram_latency 254
++# Cold-stream delay in core cycles; distinct from L2-hit latency.
++-dram_latency 640
+ 
+ # dram sched config
+ -gpgpu_dram_scheduler 1
+@@ -263,9 +278,6 @@
+ -gpgpu_wgmma_rf_traffic_assume_accumulate 0
+ -gpgpu_wgmma_rf_traffic_include_rs_a 0
+ 
+-# H100 non-power-of-two memory partition hash candidate:
+-# hash to 1024 virtual L2/HBM-bound memory subpartitions and range-reduce to
+-# the final 160 destinations. This avoids modulo bias without introducing a
+-# separate L2-to-HBM routing layer.
+--gpgpu_ipoly_non_power2_balanced 2
++# Channel-stripe permutation; preserve 80 channels and 160 L2 slices.
++-gpgpu_ipoly_non_power2_balanced 3
+ -gpgpu_ipoly_channel_stable_l2slice 0
+diff --git a/libcuda/cuda_runtime_api.cc b/libcuda/cuda_runtime_api.cc
+index a6a4663506162bf8d3624882b70294d377aa2e10..c2633e1caf5f23734d3b86c128d2cd9b78cf29c8 100644
+--- a/libcuda/cuda_runtime_api.cc
++++ b/libcuda/cuda_runtime_api.cc
+@@ -3605,12 +3605,14 @@ __host__ cudaError_t CUDARTAPI cudaEventElapsedTime(float *ms,
+   if (g_debug_execution >= 3) {
+     announce_call(__my_func__);
+   }
+-  time_t elapsed_time;
+   CUevent_st *s = get_event(start);
+   CUevent_st *e = get_event(end);
+-  if (s == NULL || e == NULL) return g_last_cudaError = cudaErrorUnknown;
+-  elapsed_time = e->clock() - s->clock();
+-  *ms = 1000 * elapsed_time;
++  if (!ms) return g_last_cudaError = cudaErrorInvalidValue;
++  if (!s || !e || !s->num_issued() || !e->num_issued())
++    return g_last_cudaError = cudaErrorInvalidResourceHandle;
++  if (!s->done() || !e->done()) return g_last_cudaError = cudaErrorNotReady;
++  const auto hz = GPGPU_Context()->the_gpgpusim->g_the_gpu->get_config().get_core_freq();
++  *ms = (static_cast<double>(e->cycle()) - s->cycle()) * 1000.0 / hz;
+   return g_last_cudaError = cudaSuccess;
+ }
+ 
+diff --git a/setup_environment b/setup_environment
+index aa0d5a768368bcef47a80b30cf89bd5b86f7e7ea..3302984952d3cb8700cd57c40b797d46cb9c99c9 100644
+--- a/setup_environment
++++ b/setup_environment
+@@ -175,7 +175,7 @@ fi
+ 
+ # Install pre-commit hook if this checkout has a real .git directory.  Submodule
+ # checkouts often use a .git file, so there is no local hooks directory here.
+-if [ -d "$GPGPUSIM_ROOT/.git/hooks" ] && [ ! -e "$GPGPUSIM_ROOT/.git/hooks/pre-commit" ]; then
++if [ -d "$GPGPUSIM_ROOT/.git/hooks" ] && [ -f "$GPGPUSIM_ROOT/scripts/pre-commit" ] && [ ! -e "$GPGPUSIM_ROOT/.git/hooks/pre-commit" ]; then
+     ln -s ../../scripts/pre-commit "$GPGPUSIM_ROOT/.git/hooks/pre-commit"
+     echo "Installed pre-commit hook for Flash module formatting"
+ fi
+diff --git a/src/abstract_hardware_model.h b/src/abstract_hardware_model.h
+index 47df93f66e5309e63b17c56007e6fb882221b2bb..e8f1ef53c459d7b07d6c5d8bcb1fd90ada8a6978 100644
+--- a/src/abstract_hardware_model.h
++++ b/src/abstract_hardware_model.h
+@@ -1123,6 +1123,12 @@ class warp_inst_t : public inst_t {
+     m_per_scalar_thread[n].memory_access_size = size;
+     m_per_scalar_thread[n].memory_access_size_valid = true;
+   }
++  void set_cp_async_dst(unsigned lane, unsigned dst) {
++    m_per_scalar_thread[lane].cp_async_dst = dst;
++  }
++  unsigned cp_async_dst(unsigned lane) const {
++    return m_per_scalar_thread[lane].cp_async_dst;
++  }
+   void print_m_accessq() {
+     if (accessq_empty())
+       return;
+@@ -1262,6 +1268,7 @@ class warp_inst_t : public inst_t {
+     }
+     dram_callback_t callback;
+     unsigned memory_access_size;
++    unsigned cp_async_dst = 0;
+     bool memory_access_size_valid;
+     new_addr_type
+         memreqaddr[MAX_ACCESSES_PER_INSN_PER_THREAD];  // effective address,
+diff --git a/src/cuda-sim/cuda-sim.cc b/src/cuda-sim/cuda-sim.cc
+index 1ae68fcc72f63c3b8c066ce3ef3ad477c001d1af..2caca3b1d8273198d5bebd14c7326e270115c8a3 100644
+--- a/src/cuda-sim/cuda-sim.cc
++++ b/src/cuda-sim/cuda-sim.cc
+@@ -532,8 +532,9 @@ void function_info::alloc_dyn_shared_mem(int shared_mem_size) {
+   symbol_table *symtab = get_symtab();
+ 
+   if (m_local_dyn_shared_mem_symbol) {
+-    addr_t addr = symtab->get_shared_next();
+-    // Simple address padding for alignment
++    // The symbol table tracks the static layout. Every launch reuses its
++    // aligned end; dynamic bytes belong to that launch, not to the function.
++    const addr_t addr = symtab->get_shared_next();
+     unsigned alignto = 128;
+     if (shared_mem_size < 128 &&
+         (shared_mem_size & (shared_mem_size - 1)) == 0) {
+@@ -545,7 +546,6 @@ void function_info::alloc_dyn_shared_mem(int shared_mem_size) {
+            m_local_dyn_shared_mem_symbol->name().c_str(), addr + addr_pad,
+            addr + addr_pad + shared_mem_size, shared_mem_size);
+     m_local_dyn_shared_mem_symbol->set_address(addr + addr_pad);
+-    symtab->alloc_shared(shared_mem_size + addr_pad);
+     // Print the dynamic allocation and the resulting total shared mem for this
+     // kernel. `m_kernel_info.smem` is the declared (static) smem size parsed
+     // at assembly time; `shared_mem_size` is the per-launch dynamic size.
+@@ -2759,6 +2759,7 @@ using flash_gpgpu_sim::wgmma_wait_group_impl;
+         if (pI->m_is_ldgsts) {
+           inst.set_per_thread_memory_access_size(
+               lane_id, last_memory_access_size());
++          inst.set_cp_async_dst(lane_id, m_last_cp_async_dst);
+         }
+         inst.data_size = insn_data_size;  // simpleAtomicIntrinsics
+         assert(inst.memory_op == insn_memory_op);
+diff --git a/src/cuda-sim/half.h b/src/cuda-sim/half.h
+index 67e607b5dab71932f0e9db76d68b220439d5fd28..bda7b3b8f22e88d9b168bc9ba3e606321cce54dc 100644
+--- a/src/cuda-sim/half.h
++++ b/src/cuda-sim/half.h
+@@ -231,7 +231,7 @@
+ /// redefined to `1` (before including half.hpp) if more IEEE-conformant
+ /// behaviour is needed.
+ #ifndef HALF_ROUND_TIES_TO_EVEN
+-#define HALF_ROUND_TIES_TO_EVEN 0  // ties away from zero
++#define HALF_ROUND_TIES_TO_EVEN 1  // PTX cvt.rn resolves halfway cases to even.
+ #endif
+ 
+ /// Value signaling overflow.
+diff --git a/src/cuda-sim/instructions.cc b/src/cuda-sim/instructions.cc
+index b8368978252b8791e47f1ac885135ad8838b52cc..e04d8b3c8a7adf53f512f433b7461df2f19c10bf 100644
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -1848,6 +1848,7 @@ void cp_async_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+   thread->m_last_effective_address = gmem_addr;
+   thread->m_last_memory_space = global_space;
+   thread->m_last_memory_access_size = source_bytes;
++  thread->m_last_cp_async_dst = smem_addr;
+ }
+ 
+ void bfe_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+@@ -4743,11 +4744,11 @@ void mul_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+         assert(0);
+       break;
+     case U64_TYPE:
+-      t.u64 = a.u64 * b.u64;
+       assert(!pI->is_wide());
+-      assert(!pI->is_hi());
+-      if (pI->is_lo())
+-        d.u64 = t.u64;
++      if (pI->is_hi())
++        d.u64 = (static_cast<unsigned __int128>(a.u64) * b.u64) >> 64;
++      else if (pI->is_lo())
++        d.u64 = a.u64 * b.u64;
+       else
+         assert(0);
+       break;
+diff --git a/src/cuda-sim/opcodes.def b/src/cuda-sim/opcodes.def
+index 64466e0c818834580b9c25e6f2ea2e305b7a619a..7c7acdac3e9f2b8eab85b7dd8461ca4c3852d837 100644
+--- a/src/cuda-sim/opcodes.def
++++ b/src/cuda-sim/opcodes.def
+@@ -145,7 +145,9 @@ OP_DEF(VOTE_OP,vote_impl,"vote",0,3)
+ OP_DEF(ACTIVEMASK_OP,activemask_impl,"activemask",1,3)
+ OP_DEF(XOR_OP,xor_impl,"xor",1,1)
+ OP_DEF(MBAR_OP,mbarrier_impl,"mbarrier",1,3)
+-OP_DEF(TMA_OP,tma_impl,"cp.async.bulk",1,5)
++// Operand zero names destination memory, not a register definition. In
++// particular a persistent tensor store reads its descriptor on every tile.
++OP_DEF(TMA_OP,tma_impl,"cp.async.bulk",0,5)
+ OP_DEF(TMA_PREFETCH_OP,tma_impl,"cp.async.bulk.prefetch",0,5)
+ OP_DEF(CP_ASYNC_OP,cp_async_impl,"cp.async",1,5)
+ OP_DEF(CP_ASYNC_MBARRIER_ARRIVE_OP,cp_async_impl,"cp.async.mbarrier.arrive",0,5)
+diff --git a/src/cuda-sim/ptx_sim.h b/src/cuda-sim/ptx_sim.h
+index 4a34bdea45d1b82c09eb98c4a36c8f08e2e22056..6348c30795340346316d1f52388363409d54198d 100644
+--- a/src/cuda-sim/ptx_sim.h
++++ b/src/cuda-sim/ptx_sim.h
+@@ -595,6 +595,7 @@ class ptx_thread_info {
+   bool m_branch_taken;
+   memory_space_t m_last_memory_space;
+   unsigned m_last_memory_access_size;
++  unsigned m_last_cp_async_dst = 0;
+   dram_callback_t m_last_dram_callback;
+   memory_space *m_shared_mem;
+   memory_space *m_sstarr_mem;
+diff --git a/src/gpgpu-sim/addrdec.cc b/src/gpgpu-sim/addrdec.cc
+index 7dde8773bd60d98799f8f5f6d9ae08b534faaea7..0c42d684f6fafef470f8ecd899910a258584a587 100644
+--- a/src/gpgpu-sim/addrdec.cc
++++ b/src/gpgpu-sim/addrdec.cc
+@@ -80,7 +80,8 @@ void linear_to_raw_address_translation::addrdec_setoption(option_parser_t opp) {
+       &ipoly_non_power2_balanced,
+       "For non-power-of-two memory partitions: 0 = legacy modulo, 1 = map "
+       "IPOLY buckets to channels before subpartitions, 2 = hash into a larger "
+-      "virtual partition space then range-reduce to the final partition count.",
++      "virtual partition space then range-reduce to the final partition count, "
++      "3 = rotate each full channel stripe by a hash of its local address.",
+       "0");
+   option_parser_register(
+       opp, "-gpgpu_ipoly_channel_stable_l2slice", OPT_UINT32,
+@@ -224,7 +225,18 @@ void linear_to_raw_address_translation::addrdec_tlx(new_addr_type addr,
+       unsigned long long int ipoly_high_bits =
+           gap ? rest_of_addr_high_bits : (addr >> ipoly_shift);
+ 
+-      if (gap && ipoly_channel_stable_l2slice) {
++      if (gap && ipoly_non_power2_balanced == 3 &&
++          !ipoly_channel_stable_l2slice) {
++        // Range reduction can collapse adjacent channels onto the same
++        // destination. Rotate *all* channels of a stripe by one offset: a
++        // permutation for arbitrary channel counts, including 80. Unlike
++        // straight modulo, power-of-two row strides also vary the offset.
++        const unsigned skew = ipoly_hash_function(rest_of_addr_high_bits, 0, 1024);
++        const unsigned channel = (decoded_channel + skew) % m_n_channel;
++        const unsigned slice = (decoded_sub_partition_in_channel ^
++                                decoded_channel ^ (skew >> 4)) & sub_partition_addr_mask;
++        sub_partition = channel * m_n_sub_partition_in_channel + slice;
++      } else if (gap && ipoly_channel_stable_l2slice) {
+         const unsigned slice_hash_seed =
+             ((decoded_channel & 0xf) ^ decoded_sub_partition_in_channel);
+         const unsigned slice_hash =
+diff --git a/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc b/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc
+index 650b1133a2e6650de97f1a40ed95e8342e545ca9..15c3a3c056b8d820918c19bb8e55b7f052f6896f 100644
+--- a/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc
++++ b/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc
+@@ -1371,8 +1371,17 @@ bool has_unsupported_operand_form(const ptx_instruction *inst,
+       allow_ldmatrix_memory_operand && inst->get_opcode() == LDMATRIX_OP;
+   const std::vector<operand_info> &operands = inst->get_operands();
+   for (unsigned i = 0; i < operands.size(); ++i) {
+-    if (operands[i].is_memory_operand() && !allow_memory_operand)
+-      return true;
++    const operand_info &op = operands[i];
++    if (!op.is_memory_operand() || allow_memory_operand) continue;
++    // Simple register+offset LDS can overlap independent ALU operations.
++    // collect_operand_regs tracks the address register; the memory chain
++    // in build_dependency_graph keeps loads (including volatile) in order.
++    if (inst->get_opcode() == LD_OP && inst->get_space() == shared_space &&
++        !inst->has_pred() && !op.is_memory_operand2() && !op.is_vector() &&
++        !op.is_immediate_address() && op.get_double_operand_type() == 0 &&
++        op.get_symbol() && op.get_symbol()->is_reg())
++      continue;
++    return true;
+   }
+   return false;
+ }
+@@ -1449,6 +1458,10 @@ pipe_t inst_pipe(inst_class_t cls) {
+ unsigned inst_latency(const sched_inst_t &inst) {
+   if (inst.inst->get_opcode() == CP_ASYNC_OP)
+     return 1;
++  // Use the SM90 shared load-to-use distance for scheduling, not the
++  // generic memory heuristic. This does not change execution latency.
++  if (inst.inst->get_opcode() == LD_OP && inst.inst->get_space() == shared_space)
++    return 29;
+ 
+   switch (inst.cls) {
+   case inst_class_t::tensor:
+diff --git a/src/gpgpu-sim/flash/tma.cc b/src/gpgpu-sim/flash/tma.cc
+index c257404f630bbead1f4e1cf858f5241cd4c24bd3..c7a2a4a36853a7d7a19861f4822d07f83efae3af 100644
+--- a/src/gpgpu-sim/flash/tma.cc
++++ b/src/gpgpu-sim/flash/tma.cc
+@@ -8,6 +8,7 @@
+ #include <cstring>
+ #include <map>
+ #include <mutex>
++#include <deque>
+ #include <set>
+ #include <unordered_map>
+ #include <utility>
+@@ -69,6 +70,18 @@ static std::atomic<unsigned long long> g_cp_async_response_fifo_nonempty_cycles{
+ static std::atomic<unsigned long long> g_cp_async_response_width_limited_cycles{
+     0};
+ static std::atomic<unsigned long long> g_cp_async_max_response_fifo{0};
++static std::atomic<unsigned long long> g_cp_async_write_bytes{0};
++static std::atomic<unsigned long long> g_cp_async_write_queue_cycles{0};
++static std::atomic<unsigned long long> g_cp_async_write_active_sm_cycles{0};
++static std::atomic<unsigned long long> g_cp_async_copy_active_sm_cycles{0};
++static std::atomic<unsigned long long> g_cp_async_group_count{0};
++static std::atomic<unsigned long long> g_cp_async_group_cycles{0};
++static std::atomic<unsigned long long> g_cp_async_rate_stalls{0};
++static std::atomic<unsigned long long> g_cp_async_window_stalls{0};
++static std::atomic<unsigned long long> g_cp_async_split_tx{0};
++static std::atomic<unsigned long long> g_cp_async_split_stalls{0};
++static std::atomic<unsigned long long> g_cp_async_write_rate_stalls{0};
++static std::atomic<unsigned long long> g_cp_async_window_byte_cycles{0};
+ 
+ static void atomic_update_max(std::atomic<unsigned long long> &target,
+                               unsigned long long value) {
+@@ -109,6 +122,18 @@ tma_progress_counters_t get_global_tma_progress_counters() {
+ 
+ cp_async_debug_counters_t get_global_cp_async_debug_counters() {
+   cp_async_debug_counters_t counters;
++  counters.write_bytes = g_cp_async_write_bytes.load(std::memory_order_relaxed);
++  counters.write_queue_cycles = g_cp_async_write_queue_cycles.load(std::memory_order_relaxed);
++  counters.write_active_sm_cycles = g_cp_async_write_active_sm_cycles.load(std::memory_order_relaxed);
++  counters.copy_active_sm_cycles = g_cp_async_copy_active_sm_cycles.load(std::memory_order_relaxed);
++  counters.group_count = g_cp_async_group_count.load(std::memory_order_relaxed);
++  counters.group_cycles = g_cp_async_group_cycles.load(std::memory_order_relaxed);
++  counters.rate_stalls = g_cp_async_rate_stalls.load(std::memory_order_relaxed);
++  counters.window_stalls = g_cp_async_window_stalls.load(std::memory_order_relaxed);
++  counters.split_tx = g_cp_async_split_tx.load(std::memory_order_relaxed);
++  counters.split_stalls = g_cp_async_split_stalls.load(std::memory_order_relaxed);
++  counters.write_rate_stalls = g_cp_async_write_rate_stalls.load(std::memory_order_relaxed);
++  counters.window_byte_cycles = g_cp_async_window_byte_cycles.load(std::memory_order_relaxed);
+   counters.tx_started = g_cp_async_tx_started.load(std::memory_order_relaxed);
+   counters.tx_completed =
+       g_cp_async_tx_completed.load(std::memory_order_relaxed);
+@@ -841,6 +866,7 @@ private:
+     uint32_t bytes_completed = 0;
+     uint32_t mf_issued_count = 0;
+     uint32_t mf_received_count = 0;
++    bool split_request = false;
+     std::set<unsigned> dependent_arrival_uids;
+ 
+     cp_async_transaction_t(gpgpu_context *ctx) : access(ctx) {}
+@@ -860,11 +886,14 @@ private:
+     std::set<unsigned> pending_txs;
+     std::map<unsigned, std::set<unsigned>> pending_groups;
+     std::map<unsigned, unsigned> tx_to_group;
++    std::map<unsigned, unsigned long long> committed_at;
++    unsigned long long next_write = 0;
+ 
+     void add_tx(unsigned tx_uid) { pending_txs.insert(tx_uid); }
+ 
+-    void commit_group() {
++    void commit_group(unsigned long long now) {
+       if (!pending_txs.empty()) {
++        committed_at.emplace(next_group_id, now);
+         for (unsigned tx_uid : pending_txs) {
+           tx_to_group[tx_uid] = next_group_id;
+         }
+@@ -883,7 +912,7 @@ private:
+       return false;
+     }
+ 
+-    bool complete_tx(unsigned tx_uid) {
++    bool complete_tx(unsigned tx_uid, unsigned long long now) {
+       auto tx_it = tx_to_group.find(tx_uid);
+       if (tx_it == tx_to_group.end()) {
+         pending_txs.erase(tx_uid);
+@@ -893,8 +922,14 @@ private:
+         auto group_it = pending_groups.find(group_id);
+         assert(group_it != pending_groups.end());
+         group_it->second.erase(tx_uid);
+-        if (group_it->second.empty())
++        if (group_it->second.empty()) {
++          auto stamp = committed_at.find(group_id);
++          assert(stamp != committed_at.end());
++          g_cp_async_group_cycles.fetch_add(now - stamp->second, std::memory_order_relaxed);
++          g_cp_async_group_count.fetch_add(1, std::memory_order_relaxed);
++          committed_at.erase(stamp);
+           pending_groups.erase(group_it);
++        }
+       }
+ 
+       if (is_waiting && pending_groups.size() <= wait_allowance) {
+@@ -919,6 +954,63 @@ private:
+       m_cp_mbarrier_arrivals;
+   unsigned m_next_cp_mbarrier_arrival_uid = 0;
+   unsigned m_cp_mf_inflight = 0;
++  unsigned m_cp_return_credit = 0;
++  unsigned m_cp_window_used = 0;
++  unsigned m_cp_split_quarters = 0;
++  unsigned m_cp_write_credit = 0;
++
++  // Up to one 128-byte write per SM cycle. A warp waiting on its own
++  // write port must not prevent a different warp from making progress.
++  struct cp_write_t {
++    unsigned uid;
++    unsigned long long cycle;
++  };
++  std::deque<cp_write_t> m_cp_write_queue;
++  std::deque<cp_write_t> m_cp_write_pipe;
++
++  void cycle_cp_writes(const shader_core_config &config) {
++    const auto now = current_cycle();
++    if (!m_cp_write_pipe.empty() && m_cp_write_pipe.front().cycle <= now) {
++      const unsigned uid = m_cp_write_pipe.front().uid;
++      m_cp_write_pipe.pop_front();
++      const unsigned size = m_cp_transactions.at(uid).access.get_size();
++      assert(m_cp_window_used >= size);
++      m_cp_window_used -= size;
++      g_cp_async_write_bytes.fetch_add(size, std::memory_order_relaxed);
++      finalize_cp_async_transaction(uid);
++    }
++    if (m_cp_window_used)
++      g_cp_async_window_byte_cycles.fetch_add(m_cp_window_used, std::memory_order_relaxed);
++    // Save fractional service across consecutive writes, but no idle bursts.
++    const unsigned rate = config.gpgpu_cp_async_write_rate;
++    if (rate)
++      m_cp_write_credit = m_cp_write_queue.empty() ? 0 :
++          std::min(128u + rate - 1, m_cp_write_credit + rate);
++    for (auto it = m_cp_write_queue.begin(); it != m_cp_write_queue.end(); ++it) {
++      const auto &tx = m_cp_transactions.at(it->uid);
++      auto &group = m_cp_group_info.at({tx.cta_id, tx.warp_id});
++      if (group.next_write > now) continue;
++      const unsigned bytes = tx.access.get_size();
++      if (rate) {
++        assert(bytes <= 128);
++        if (m_cp_write_credit < bytes) {
++          g_cp_async_write_rate_stalls.fetch_add(1, std::memory_order_relaxed);
++          break;
++        }
++        m_cp_write_credit -= bytes;
++      }
++      unsigned interval = config.gpgpu_cp_async_warp_interval;
++      const unsigned bandwidth = config.gpgpu_cp_async_warp_bytes;
++      if (bandwidth)
++        interval = std::max(interval, (bytes + bandwidth - 1) / bandwidth);
++      group.next_write = now + interval;
++      g_cp_async_write_queue_cycles.fetch_add(now - it->cycle, std::memory_order_relaxed);
++      g_cp_async_write_active_sm_cycles.fetch_add(1, std::memory_order_relaxed);
++      m_cp_write_pipe.push_back({it->uid, now + config.gpgpu_cp_async_write_latency});
++      m_cp_write_queue.erase(it);
++      break;
++    }
++  }
+ 
+   std::list<mem_fetch *> m_response_fifo;
+ 
+@@ -1030,7 +1122,7 @@ private:
+     unsigned warp_id = it->second.warp_id;
+     auto group_it = m_cp_group_info.find(std::make_pair(cta_id, warp_id));
+     assert(group_it != m_cp_group_info.end());
+-    bool should_release = group_it->second.complete_tx(tx_uid);
++    bool should_release = group_it->second.complete_tx(tx_uid, current_cycle());
+     if (should_release) {
+       g_cp_async_wait_releases.fetch_add(1, std::memory_order_relaxed);
+       m_barriers->release_cp_async_warp(warp_id);
+@@ -1093,7 +1185,10 @@ private:
+     }
+ 
+     if (tx.bytes_completed >= tx.access.get_size()) {
+-      finalize_cp_async_transaction(tx_uid);
++      if (m_shader_ctx->get_config()->gpgpu_cp_async_write_latency)
++        m_cp_write_queue.push_back({tx_uid, current_cycle()});
++      else
++        finalize_cp_async_transaction(tx_uid);
+     }
+ 
+     mem_fetch *parent_to_delete =
+@@ -1103,10 +1198,17 @@ private:
+   }
+ 
+   void issue_cp_async_requests() {
+-    if (m_cp_issue_queue.empty())
++    if (m_cp_issue_queue.empty()) {
++      m_cp_split_quarters = 0;
+       return;
++    }
+ 
+     g_cp_async_issue_queue_cycles.fetch_add(1, std::memory_order_relaxed);
++    if (m_cp_split_quarters >= 4) {
++      m_cp_split_quarters -= 4;
++      g_cp_async_split_stalls.fetch_add(1, std::memory_order_relaxed);
++      return;
++    }
+     atomic_update_max(g_cp_async_max_issue_queue, m_cp_issue_queue.size());
+     atomic_update_max(g_cp_async_max_inflight, m_cp_mf_inflight);
+ 
+@@ -1134,6 +1236,17 @@ private:
+       auto tx_it = m_cp_transactions.find(tx_uid);
+       assert(tx_it != m_cp_transactions.end());
+       auto &tx = tx_it->second;
++      const auto *config = m_shader_ctx->get_config();
++      if (config->gpgpu_cp_async_write_latency) {
++        const unsigned limit = config->gpgpu_cp_async_window_bytes;
++        const unsigned bytes = tx.access.get_size();
++        assert(!limit || limit >= bytes);
++        if (limit && m_cp_window_used + bytes > limit) {
++          g_cp_async_window_stalls.fetch_add(1, std::memory_order_relaxed);
++          break;
++        }
++        m_cp_window_used += bytes;
++      }
+ 
+       mem_fetch *mf =
+           m_mf_allocator->alloc(tx.inst, tx.access, current_cycle());
+@@ -1152,6 +1265,11 @@ private:
+       atomic_update_max(g_cp_async_max_inflight, m_cp_mf_inflight);
+       issued_requests++;
+       m_cp_issue_queue.pop_front();
++      if (tx.split_request) {
++        g_cp_async_split_tx.fetch_add(1, std::memory_order_relaxed);
++        m_cp_split_quarters += config->gpgpu_cp_async_split_quarters;
++        if (m_cp_split_quarters >= 4) break;
++      }
+     }
+ 
+     if (issued_requests > 0)
+@@ -1179,10 +1297,26 @@ public:
+         ++active_lane_count;
+     }
+     if (active_lane_count > 1) {
+-      reject_unsupported_tma(
+-          "multiple active lanes in one TMA instruction are not supported; "
+-          "TMA must be issued by one thread",
+-          pI);
++      // Hopper lowers a warp-uniform tensor store to one UTMASTG. Verify
++      // uniformity before issuing it once; never merge distinct requests.
++      if (active_lane_count != warp_size ||
++          tma_static_info.tma_type != inst_t::tma_static_info_t::TMA_TENSOR ||
++          tma_static_info.dst_space != inst_t::tma_static_info_t::TMA_GLOBAL ||
++          tma_static_info.src_space != inst_t::tma_static_info_t::TMA_SHARED_CTA)
++        reject_unsupported_tma("expected a single issuer or a full warp tensor store", pI);
++      const auto &first = pI->get_tma_dyn_info(0);
++      for (unsigned lane = 1; lane < warp_size; ++lane) {
++        const auto &other = pI->get_tma_dyn_info(lane);
++        if (other.src_addr != first.src_addr || other.dst_addr != first.dst_addr ||
++            other.size_in_bytes != first.size_in_bytes ||
++            other.mbar_addr != first.mbar_addr ||
++            memcmp(other.coords, first.coords, sizeof(first.coords)) ||
++            other.has_tensormap_descriptor != first.has_tensormap_descriptor ||
++            (first.has_tensormap_descriptor &&
++             memcmp(other.tensormap_descriptor, first.tensormap_descriptor,
++                    sizeof(first.tensormap_descriptor))))
++          reject_unsupported_tma("non-uniform warp tensor store", pI);
++      }
+     }
+ 
+     for (unsigned laneid = 0; laneid < warp_size; laneid++) {
+@@ -1295,6 +1429,7 @@ public:
+             (unsigned long long)tma_dyn_info.src_addr,
+             tma_dyn_info.size_in_bytes, tma_dyn_info.mbar_addr, tx_uid,
+             tma_static_info.tma_type);
++        break;  // A single issuing lane or one validated warp-uniform store.
+       }
+     }
+   }
+@@ -1327,10 +1462,15 @@ public:
+       accesses.push_back(access_inst.accessq_back());
+       access_inst.accessq_pop_back();
+     }
++    const unsigned granularity =
++        effective_cp_async_request_granularity(m_shader_ctx->get_config());
+     accesses = coalesce_cp_async_accesses(
+-        accesses,
+-        effective_cp_async_request_granularity(m_shader_ctx->get_config()),
+-        m_shader_ctx->get_gpu()->gpgpu_ctx);
++        accesses, granularity, m_shader_ctx->get_gpu()->gpgpu_ctx);
++    // Charge only the excess over a packed transfer by this warp. Place
++    // the cost before the final request so even an isolated warp pays it.
++    const unsigned packed =
++        (inst.active_count() * src_size + granularity - 1) / granularity;
++    unsigned excess = accesses.size() > packed ? accesses.size() - packed : 0;
+ 
+     auto &group = m_cp_group_info[std::make_pair(cta_id, warp_id)];
+     for (const auto &access : accesses) {
+@@ -1338,6 +1478,10 @@ public:
+ 
+       cp_async_transaction_t tx(m_shader_ctx->get_gpu()->gpgpu_ctx);
+       tx.access = access;
++      if (excess) {
++        tx.split_request = true;
++        --excess;
++      }
+       tx.inst = inst;
+       tx.cta_id = cta_id;
+       tx.warp_id = warp_id;
+@@ -1408,7 +1552,7 @@ public:
+   }
+ 
+   void commit_cp_async_group(unsigned cta_id, unsigned warp_id) {
+-    m_cp_group_info[std::make_pair(cta_id, warp_id)].commit_group();
++    m_cp_group_info[std::make_pair(cta_id, warp_id)].commit_group(current_cycle());
+   }
+ 
+   void wait_cp_async_group(unsigned cta_id, unsigned warp_id,
+@@ -1472,6 +1616,10 @@ public:
+       }
+     }
+ 
++    if (!m_cp_transactions.empty()) {
++      g_cp_async_copy_active_sm_cycles.fetch_add(1, std::memory_order_relaxed);
++      if (config->gpgpu_cp_async_write_latency) cycle_cp_writes(*config);
++    }
+     unsigned cp_waiting_warps = 0;
+     for (const auto &entry : m_cp_group_info) {
+       if (entry.second.is_waiting)
+@@ -1493,6 +1641,20 @@ public:
+             : 1;
+     unsigned tma_responses = 0;
+     unsigned cp_responses = 0;
++    const unsigned rate = config->gpgpu_cp_async_response_bytes;
++    const unsigned burst = config->gpgpu_cp_async_burst_bytes;
++    if (rate && burst) {
++      // Save unused return bandwidth during memory stalls, never across
++      // drained windows. A sector must fit even with a small token bucket.
++      m_cp_return_credit = m_cp_mf_inflight
++          ? std::min(m_cp_return_credit + rate, burst) : 0;
++    } else if (rate) {
++      if (m_response_fifo.empty() ||
++          m_response_fifo.front()->get_access_type() != CP_ASYNC_ACC_R)
++        m_cp_return_credit = 0;
++      else
++        m_cp_return_credit += rate;
++    }
+     if (!m_response_fifo.empty()) {
+       g_cp_async_response_fifo_nonempty_cycles.fetch_add(
+           1, std::memory_order_relaxed);
+@@ -1506,6 +1668,18 @@ public:
+               1, std::memory_order_relaxed);
+           break;
+         }
++        if (rate) {
++          const mem_fetch *parent = mf->get_original_mf();
++          unsigned bytes = parent ? std::min(mf->get_data_size(), parent->get_data_size())
++                                  : mf->get_data_size();
++          assert(!burst || burst >= bytes);
++          if (m_cp_return_credit < bytes) {
++            g_cp_async_rate_stalls.fetch_add(1, std::memory_order_relaxed);
++            break;
++          }
++          m_cp_return_credit -= bytes;
++          if (!burst && m_cp_return_credit >= rate) m_cp_return_credit = rate - 1;
++        }
+         m_response_fifo.pop_front();
+         process_cp_async_response(mf);
+         cp_responses++;
+diff --git a/src/gpgpu-sim/flash/tma.h b/src/gpgpu-sim/flash/tma.h
+index c0491bad4c9687d895450107fb88a674e6cab9b4..076c3966eabf391b2f27529e20f26e6a3bc8d6cf 100644
+--- a/src/gpgpu-sim/flash/tma.h
++++ b/src/gpgpu-sim/flash/tma.h
+@@ -62,6 +62,18 @@ struct cp_async_debug_counters_t {
+   unsigned long long response_fifo_nonempty_cycles = 0;
+   unsigned long long response_width_limited_cycles = 0;
+   unsigned long long max_response_fifo = 0;
++  unsigned long long write_bytes = 0;
++  unsigned long long write_queue_cycles = 0;
++  unsigned long long write_active_sm_cycles = 0;
++  unsigned long long copy_active_sm_cycles = 0;
++  unsigned long long group_count = 0;
++  unsigned long long group_cycles = 0;
++  unsigned long long rate_stalls = 0;
++  unsigned long long window_stalls = 0;
++  unsigned long long split_tx = 0;
++  unsigned long long split_stalls = 0;
++  unsigned long long write_rate_stalls = 0;
++  unsigned long long window_byte_cycles = 0;
+ };
+ 
+ cp_async_debug_counters_t get_global_cp_async_debug_counters();
+diff --git a/src/gpgpu-sim/gpu-sim.cc b/src/gpgpu-sim/gpu-sim.cc
+index 78a7b0aff3d0a406ce11ccdbe6929c44147b1533..f9612e17e9fa79218b5e7f6e2b4dcbae8804ef2c 100644
+--- a/src/gpgpu-sim/gpu-sim.cc
++++ b/src/gpgpu-sim/gpu-sim.cc
+@@ -763,6 +763,58 @@ void shader_core_config::reg_options(class OptionParser *opp) {
+       &gpgpu_cp_async_response_width,
+       "Ordinary cp.async memory responses accepted per SM per cycle (default=1)",
+       "1");
++  option_parser_register(
++      opp, "-gpgpu_cp_async_split_quarters", OPT_UINT32,
++      &gpgpu_cp_async_split_quarters,
++      "Extra request issue occupancy in quarter cycles per excess cp.async transaction", "0");
++  option_parser_register(
++      opp, "-gpgpu_cp_async_slice_pct", OPT_UINT32,
++      &gpgpu_cp_async_slice_pct,
++      "cp.async sectors per 100 interconnect ticks per L2 slice (0: bypass)", "0");
++  option_parser_register(
++      opp, "-gpgpu_cp_async_reuse_ticks", OPT_UINT32,
++      &gpgpu_cp_async_reuse_ticks,
++      "Cross-cluster read reuse interval in ICNT ticks (0: off)", "0");
++  option_parser_register(
++      opp, "-gpgpu_cp_async_response_bytes", OPT_UINT32,
++      &gpgpu_cp_async_response_bytes,
++      "Per-SM cp.async return bytes/cycle (0: packet limit only)", "0");
++  option_parser_register(
++      opp, "-gpgpu_cp_async_burst_bytes", OPT_UINT32,
++      &gpgpu_cp_async_burst_bytes,
++      "cp.async token capacity while requests are in flight (0: no idle credit)", "0");
++  option_parser_register(
++      opp, "-gpgpu_cp_async_write_latency", OPT_UINT32,
++      &gpgpu_cp_async_write_latency,
++      "Cycles from cp.async shared write dispatch to visibility (0: bypass)", "0");
++  option_parser_register(
++      opp, "-gpgpu_cp_async_warp_bytes", OPT_UINT32,
++      &gpgpu_cp_async_warp_bytes,
++      "Bytes per cycle per warp, subject to the minimum warp interval (0: fixed)", "0");
++  option_parser_register(
++      opp, "-gpgpu_cp_async_window_bytes", OPT_UINT32,
++      &gpgpu_cp_async_window_bytes,
++      "Per-SM issued bytes not yet visible in shared memory (0: unlimited)", "0");
++  option_parser_register(
++      opp, "-gpgpu_cp_async_write_rate", OPT_UINT32,
++      &gpgpu_cp_async_write_rate,
++      "Shared copy write bytes per SM cycle (0: unrestricted)", "0");
++  option_parser_register(
++      opp, "-gpgpu_cp_async_warp_interval", OPT_UINT32,
++      &gpgpu_cp_async_warp_interval,
++      "Cycles between shared copy writes from the same warp", "0");
++  option_parser_register(
++      opp, "-gpgpu_cp_async_bank_quarters", OPT_UINT32,
++      &gpgpu_cp_async_bank_quarters,
++      "Quarter cycles of copy port occupancy per extra shared bank round", "0");
++  option_parser_register(
++      opp, "-gpgpu_cp_async_extra_lane_period", OPT_UINT32,
++      &gpgpu_cp_async_extra_lane_period,
++      "Cycles between grants of extra cp.async lanes (1: full width)", "1");
++  option_parser_register(
++      opp, "-gpgpu_cp_async_distinct_cta", OPT_BOOL,
++      &gpgpu_cp_async_distinct_cta,
++      "Require distinct destination CTAs for dual cp.async delivery", "0");
+   option_parser_register(
+       opp, "-gpgpu_cp_async_request_granularity", OPT_UINT32,
+       &gpgpu_cp_async_request_granularity,
+@@ -1496,6 +1548,12 @@ bool sst_gpgpu_sim::active() {
+ 
+ void gpgpu_sim::init() {
+   // run a CUDA grid on the GPU microarchitecture simulator
++  if (m_shader_config->gpgpu_cp_async_slice_pct) {
++    m_copy_credit.assign(m_memory_config->m_n_mem_sub_partition, 0);
++    if (m_shader_config->gpgpu_cp_async_reuse_ticks)
++      m_copy_tags.assign(m_copy_credit.size() * 256, copy_tag{});
++    m_copy_tick = 0;
++  }
+   gpu_sim_cycle = 0;
+   gpu_sim_insn = 0;
+   last_gpu_sim_insn = 0;
+@@ -1945,6 +2003,18 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
+          l2_partition_extra_latency_cycles);
+   auto cp_async_debug = flash_gpgpu_sim::get_global_cp_async_debug_counters();
+   printf("cp_async_debug_tx_started = %llu\n", cp_async_debug.tx_started);
++  printf("cp_async_debug_write_bytes = %llu\n", cp_async_debug.write_bytes);
++  printf("cp_async_debug_write_queue_cycles = %llu\n", cp_async_debug.write_queue_cycles);
++  printf("cp_async_debug_write_active_sm_cycles = %llu\n", cp_async_debug.write_active_sm_cycles);
++  printf("cp_async_debug_copy_active_sm_cycles = %llu\n", cp_async_debug.copy_active_sm_cycles);
++  printf("cp_async_debug_group_count = %llu\n", cp_async_debug.group_count);
++  printf("cp_async_debug_group_cycles = %llu\n", cp_async_debug.group_cycles);
++  printf("cp_async_debug_rate_stalls = %llu\n", cp_async_debug.rate_stalls);
++  printf("cp_async_debug_window_stalls = %llu\n", cp_async_debug.window_stalls);
++  printf("cp_async_debug_split_tx = %llu\n", cp_async_debug.split_tx);
++  printf("cp_async_debug_split_stalls = %llu\n", cp_async_debug.split_stalls);
++  printf("cp_async_debug_write_rate_stalls = %llu\n", cp_async_debug.write_rate_stalls);
++  printf("cp_async_debug_window_byte_cycles = %llu\n", cp_async_debug.window_byte_cycles);
+   printf("cp_async_debug_tx_completed = %llu\n", cp_async_debug.tx_completed);
+   printf("cp_async_debug_mf_issued = %llu\n", cp_async_debug.mf_issued);
+   printf("cp_async_debug_mf_responses = %llu\n", cp_async_debug.mf_responses);
+@@ -2094,6 +2164,9 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
+     if (!m_memory_config->m_L2_config.disabled() &&
+         m_memory_config->m_L2_config.get_num_lines()) {
+       // L2c_print_cache_stat();
++      printf("cp_slice_served = %llu\n", m_copy_served);
++      printf("cp_slice_reused = %llu\n", m_copy_reused);
++      printf("cp_slice_stalls = %llu\n", m_copy_stalls);
+       printf("L2_total_cache_accesses = %llu\n", total_l2_css.accesses);
+       printf("L2_total_cache_misses = %llu\n", total_l2_css.misses);
+       if (total_l2_css.accesses > 0)
+@@ -2518,13 +2591,38 @@ void gpgpu_sim::cycle() {
+   if (clock_mask & ICNT && !gem5_integrated) {
+     profiler.start_step();
+     // pop from memory controller to interconnect
++    const unsigned slice_rate = m_shader_config->gpgpu_cp_async_slice_pct;
++    const unsigned reuse_ticks = m_shader_config->gpgpu_cp_async_reuse_ticks;
++    if (slice_rate) ++m_copy_tick;
+     for (unsigned i = 0; i < m_memory_config->m_n_mem_sub_partition; i++) {
+       mem_fetch *mf = m_memory_sub_partition[i]->top();
++      // Accumulate fractional service, with at most one idle sector saved.
++      if (slice_rate)
++        m_copy_credit[i] = std::min(99u + slice_rate, m_copy_credit[i] + slice_rate);
+       if (mf) {
+         unsigned response_size =
+             mf->get_is_write() ? mf->get_ctrl_size() : mf->size();
+         if (::icnt_has_buffer(m_shader_config->mem2device(i), response_size)) {
+-          // if (!mf->get_is_write())
++          if (slice_rate && mf->get_access_type() == CP_ASYNC_ACC_R) {
++            const auto sector = mf->get_addr() / 32;
++            copy_tag *tag = nullptr;
++            if (reuse_ticks) {
++              const unsigned slot = (sector ^ (sector >> 8) ^ (sector >> 16)) & 255;
++              tag = &m_copy_tags[256 * i + slot];
++            }
++            if (tag && tag->tick && tag->sector == sector &&
++                tag->cluster != mf->get_tpc() && m_copy_tick - tag->tick <= reuse_ticks) {
++              ++m_copy_reused;
++            } else {
++              if (m_copy_credit[i] < 100) {
++                ++m_copy_stalls;
++                continue;
++              }
++              m_copy_credit[i] -= 100;
++              if (tag) *tag = {sector, m_copy_tick, mf->get_tpc()};
++              ++m_copy_served;
++            }
++          }
+           mf->set_return_timestamp(gpu_sim_cycle + gpu_tot_sim_cycle);
+           mf->set_status(IN_ICNT_TO_SHADER, gpu_sim_cycle + gpu_tot_sim_cycle);
+           ::icnt_push(m_shader_config->mem2device(i), mf->get_tpc(), mf,
+diff --git a/src/gpgpu-sim/gpu-sim.h b/src/gpgpu-sim/gpu-sim.h
+index b84a444c8193ac4de7e15d380e1a249513dea18e..00c3f7e951ca4f947a3321c1deb95a1759a5fa37 100644
+--- a/src/gpgpu-sim/gpu-sim.h
++++ b/src/gpgpu-sim/gpu-sim.h
+@@ -725,6 +725,16 @@ class gpgpu_sim : public gpgpu_t {
+   class memory_partition_unit **m_memory_partition_unit;
+   class memory_sub_partition **m_memory_sub_partition;
+ 
++  // Timing tags only: each original response still traverses the NoC.
++  struct copy_tag {
++    unsigned long long sector = 0, tick = 0;
++    unsigned cluster = 0;
++  };
++  std::vector<unsigned> m_copy_credit;
++  std::vector<copy_tag> m_copy_tags;
++  unsigned long long m_copy_tick = 0;
++  unsigned long long m_copy_reused = 0, m_copy_served = 0, m_copy_stalls = 0;
++
+   std::vector<kernel_info_t *> m_running_kernels;
+   unsigned m_last_issued_kernel;
+ 
+diff --git a/src/gpgpu-sim/icnt_wrapper.cc b/src/gpgpu-sim/icnt_wrapper.cc
+index dc25160e7726342ca1226da14f764e44859e58f6..27ec41a308a8cc5a3cf7add5a78a4b8dfc3d28a7 100644
+--- a/src/gpgpu-sim/icnt_wrapper.cc
++++ b/src/gpgpu-sim/icnt_wrapper.cc
+@@ -178,6 +178,13 @@ void icnt_reg_options(class OptionParser* opp) {
+       &g_inct_config.multi_grant_reply,
+       "Allow one reply-network input to grant multiple outputs per cycle",
+       "0");
++  option_parser_register(opp, "-icnt_tma_reply_grants", OPT_UINT32,
++                         &g_inct_config.tma_reply_grants,
++                         "Shared TMA read replies per iSLIP cycle (0: unlimited)",
++                         "0");
++  option_parser_register(opp, "-icnt_tma_dual_reply", OPT_UINT32,
++                         &g_inct_config.tma_dual_reply,
++                         "Allow a second TMA read per output after first grants", "0");
+ }
+ 
+ void icnt_wrapper_init() {
+diff --git a/src/gpgpu-sim/local_interconnect.cc b/src/gpgpu-sim/local_interconnect.cc
+index 791a5e8101c73e3090e50720780828ea4fea3ee8..4a5227bf765c4deca04a586789608e07ae58419b 100644
+--- a/src/gpgpu-sim/local_interconnect.cc
++++ b/src/gpgpu-sim/local_interconnect.cc
+@@ -240,6 +240,9 @@ xbar_router::xbar_router(unsigned router_id, enum Interconnect_type m_type,
+   total_nodes = n_shader + n_mem;
+   verbose = m_localinct_config.verbose;
+   grant_cycles = m_localinct_config.grant_cycles;
++  tma_reply_grants = m_type == REPLY_NET ? m_localinct_config.tma_reply_grants : 0;
++  tma_dual_reply = m_type == REPLY_NET && m_localinct_config.tma_dual_reply;
++  if (tma_dual_reply) tma_second_pass.reserve(n_shader);
+   grant_cycles_count = m_localinct_config.grant_cycles;
+   use_voq = m_localinct_config.use_voq != 0;
+   allow_multi_grant =
+@@ -409,21 +412,25 @@ void xbar_router::RR_Advance() {
+ // https://www.cs.rutgers.edu/~sn624/552-F18/papers/islip.pdf
+ void xbar_router::iSLIP_Advance() {
+   bool active = false;
+-  vector<bool> input_granted(total_nodes, false);
+-
+   unsigned conflict_sub = 0;
+   unsigned reqs = 0;
+   CollectRequestStats(&active, &conflict_sub);
++  vector<bool> input_granted(active && !allow_multi_grant ? total_nodes : 0, false);
+ 
+   conflicts += conflict_sub;
+   if (active) {
+     conflicts_util += conflict_sub;
+     cycles_util++;
+   }
+-  // do iSLIP
+-  for (unsigned i = active_out_buffer_base;
+-       i < active_out_buffer_base + active_out_buffers; ++i) {
++  // Rotate after the last shared grant so a saturated link cannot starve
++  // higher-numbered SMs. Other traffic can still use the remaining outputs.
++  unsigned remaining = tma_reply_grants;
++  const unsigned start = first_reply_output;
++  auto grant = [&](unsigned index, bool second) {
++    unsigned i = active_out_buffer_base + index;
+     if (Has_Buffer_Out(i, 1)) {
++      // Still count full outputs and their occupancy while inputs are idle.
++      if (!active) return;
+ 
+       // Only check the input buffers.
+       for (unsigned j = 0; j < active_in_buffers; ++j) {
+@@ -432,6 +439,17 @@ void xbar_router::iSLIP_Advance() {
+ 
+         if ((allow_multi_grant || !input_granted[node_id]) &&
+             InputHasPacketForOutput(node_id, i)) {
++          if (tma_reply_grants || tma_dual_reply) {
++            const Packet &head = in_buffers[node_id][InputQueueIndex(i)].front();
++            bool tma = static_cast<mem_fetch *>(head.data)->get_access_type() == TMA_ACC_R;
++            if (second && !tma) continue;
++            if (tma && tma_reply_grants) {
++              if (!remaining) continue;
++              if (--remaining == 0)
++                first_reply_output = (index + 1) % active_out_buffers;
++            }
++            if (tma && tma_dual_reply && !second) tma_second_pass.push_back(index);
++          }
+           TransferPacket(node_id, i);
+           if (!allow_multi_grant) input_granted[node_id] = true;
+           if (verbose)
+@@ -465,7 +483,18 @@ void xbar_router::iSLIP_Advance() {
+       out_buffer_full++;
+       output_full_events[i]++;
+     }
++  };
++  for (unsigned offset = 0; offset < active_out_buffers; ++offset) {
++    unsigned index = start + offset;
++    if (index >= active_out_buffers) index -= active_out_buffers;
++    grant(index, false);
++  }
++  // A second lane can only spend credits left after every output had a turn.
++  for (unsigned index : tma_second_pass) {
++    if (tma_reply_grants && !remaining) break;
++    grant(index, true);
+   }
++  tma_second_pass.clear();
+ 
+   if (active) {
+     reqs_util += reqs;
+@@ -608,8 +637,12 @@ void xbar_router::CollectRequestStats(bool *active,
+        input < active_in_buffer_base + active_in_buffers; ++input) {
+     if (InputHasPackets(input)) {
+       *active = true;
++      break;
+     }
+   }
++  const bool trace_prearb =
++      router_type == REQ_NET && req_noc_trace::instance().trace_prearb();
++  if (!*active && !trace_prearb) return;
+ 
+   for (unsigned output = active_out_buffer_base;
+        output < active_out_buffer_base + active_out_buffers; ++output) {
+@@ -632,7 +665,7 @@ void xbar_router::CollectRequestStats(bool *active,
+     }
+     if (requesters > 0)
+       *conflicts += requesters - 1;
+-    if (router_type == REQ_NET && req_noc_trace::instance().trace_prearb()) {
++    if (trace_prearb) {
+       req_noc_trace::instance().log_prearb(
+           cycles, first_input, output, output - active_out_buffer_base,
+           requesters, queued_pkts, front_mf);
+@@ -642,6 +675,10 @@ void xbar_router::CollectRequestStats(bool *active,
+ 
+ void xbar_router::DisplayStats(const char *name) const {
+   printf("%s_Network_injected_packets_num = %lld\n", name, packets_num);
++  // Cumulative occupancy integrals, sampled after arbitration. At a drained
++  // kernel boundary delta(packet cycles)/delta(packets) gives mean residence.
++  printf("%s_Network_input_packet_cycles = %llu\n", name, in_buffer_util);
++  printf("%s_Network_output_packet_cycles = %llu\n", name, out_buffer_util);
+   printf("%s_Network_cycles = %lld\n", name, cycles);
+   printf("%s_Network_injected_packets_per_cycle = %12.4f%s\n", name,
+          (float)(packets_num) / (cycles), router_type == REQ_NET ? " " : "");
+diff --git a/src/gpgpu-sim/local_interconnect.h b/src/gpgpu-sim/local_interconnect.h
+index 35ad913d779ec4945949d0a99d5ec5267978bc70..24580c1d1b937b07de6d530423b2c2f7c3d21d8a 100644
+--- a/src/gpgpu-sim/local_interconnect.h
++++ b/src/gpgpu-sim/local_interconnect.h
+@@ -50,6 +50,8 @@ struct inct_config {
+   unsigned use_voq;
+   unsigned multi_grant_request;
+   unsigned multi_grant_reply;
++  unsigned tma_reply_grants;
++  unsigned tma_dual_reply = 0;
+ };
+ 
+ class xbar_router {
+@@ -141,6 +143,10 @@ class xbar_router {
+   unsigned grant_cycles_count;
+   bool use_voq;
+   bool allow_multi_grant;
++  unsigned tma_reply_grants;
++  unsigned first_reply_output = 0;
++  bool tma_dual_reply;
++  vector<unsigned> tma_second_pass;
+ 
+   friend class LocalInterconnect;
+ };
+diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
+index d88f059754fa30c42f91d12e7bd8ae2db5c6b428..a5f52cb91c7a4617ba86f2ce526910776860776f 100644
+--- a/src/gpgpu-sim/shader.cc
++++ b/src/gpgpu-sim/shader.cc
+@@ -499,6 +499,10 @@ void shader_core_ctx::create_exec_pipeline() {
+       in_ports.push_back(&m_pipeline_reg[ID_OC_INT]);
+       out_ports.push_back(&m_pipeline_reg[OC_EX_INT]);
+     }
++    if (m_config->gpgpu_num_tma_units > 0) {
++      in_ports.push_back(&m_pipeline_reg[ID_OC_TMA]);
++      out_ports.push_back(&m_pipeline_reg[OC_EX_TMA]);
++    }
+     if (m_config->gpgpu_num_cp_async_units > 0) {
+       in_ports.push_back(&m_pipeline_reg[ID_OC_CP_ASYNC]);
+       out_ports.push_back(&m_pipeline_reg[OC_EX_CP_ASYNC]);
+@@ -2477,6 +2481,8 @@ void scheduler_unit::cycle() {
+               // This code need to be refactored
+               if (pI->op != TENSOR_CORE_OP && pI->op != SFU_OP &&
+                   pI->op != DP_OP &&
++                  !(pI->op == TENSOR_MEMORY_ACCELERATOR_OP &&
++                    m_shader->m_config->gpgpu_num_tma_units > 0) &&
+                   pI->op != ASYNC_COPY_OP &&
+                   !(pI->op == TENSOR_MAP_OP &&
+                     m_shader->m_config->gpgpu_num_tensormap_units > 0) &&
+@@ -3909,12 +3915,43 @@ void tma_fu::issue(register_set &source_reg) {
+   pipelined_simd_unit::issue(source_reg);
+ }
+ 
++// Each 128-byte wavefront writes independently. Zero-filled lanes still
++// write the full copy size; only predicated-off lanes are absent.
++static unsigned cp_async_extra_rounds(const warp_inst_t &inst,
++                                      const shader_core_config &config) {
++  const unsigned lanes = 128 / inst.data_size;
++  unsigned extra = 0;
++  for (unsigned start = 0; start < inst.warp_size(); start += lanes) {
++    unsigned hits[32] = {};
++    unsigned rounds = 1;
++    for (unsigned i = start; i < start + lanes && i < inst.warp_size(); ++i) {
++      if (!inst.active(i)) continue;
++      for (unsigned b = 0; b < inst.data_size; b += 4) {
++        unsigned bank = config.shmem_bank_func(inst.cp_async_dst(i) + b);
++        rounds = std::max(rounds, ++hits[bank]);
++      }
++    }
++    extra += rounds - 1;
++  }
++  return extra;
++}
++
+ void cp_async_fu::issue(register_set &source_reg) {
+   bool partition_issue =
+       m_config->sub_core_model && this->is_issue_partitioned();
+   warp_inst_t **ready_reg =
+       source_reg.get_ready(partition_issue, m_issue_reg_id);
+   (*ready_reg)->op_pipe = CP_ASYNC__OP;
++  const unsigned cost = m_config->gpgpu_cp_async_bank_quarters;
++  if (cost && (*ready_reg)->m_is_ldgsts) {
++    assert(m_config->num_shmem_bank == 32);
++    unsigned quarters = m_bank_fraction +
++                        cost * cp_async_extra_rounds(**ready_reg, *m_config);
++    // Hold off the next issue beyond the normal dispatch interval. The
++    // result-bus reservation of this instruction remains unchanged.
++    m_bank_stall = (*ready_reg)->initiation_interval + quarters / 4;
++    m_bank_fraction = quarters % 4;
++  }
+   m_core->incmem_stat(m_core->get_config()->warp_size, (*ready_reg)->latency);
+   pipelined_simd_unit::issue(source_reg);
+ }
+@@ -6654,8 +6691,17 @@ void simt_core_cluster::icnt_cycle() {
+       m_config->gpgpu_cp_async_response_width
+           ? m_config->gpgpu_cp_async_response_width
+           : 1;
++  // Keep one lane available every cycle. Stagger the extra capacity across
++  // clusters so the interconnect does not see synchronized bursts.
++  const unsigned period = m_config->gpgpu_cp_async_extra_lane_period;
++  if (period > 1 && cp_async_response_width > 1 &&
++      (m_gpu->gpu_tot_sim_cycle + m_gpu->gpu_sim_cycle + m_cluster_id) % period)
++    cp_async_response_width = 1;
+   unsigned tma_responses_accepted = 0;
+   unsigned cp_async_responses_accepted = 0;
++  const bool distinct_cta = m_config->gpgpu_cp_async_distinct_cta &&
++                            cp_async_response_width == 2;
++  unsigned first_core = 0, first_cta = 0;
+ 
+   while (!m_response_fifo.empty()) {
+     mem_fetch *mf = m_response_fifo.front();
+@@ -6669,6 +6715,16 @@ void simt_core_cluster::icnt_cycle() {
+       unsigned width = is_cp_async ? cp_async_response_width : tma_response_width;
+       if (accepted < width &&
+           !m_core[cid]->tma_response_buffer_full()) {
++        // Test a single receive port per destination CTA. Preserve FIFO order
++        // on a conflict, including when two sectors share a parent request.
++        if (is_cp_async && distinct_cta) {
++          const mem_fetch *parent = mf->get_original_mf();
++          unsigned wid = (parent ? parent : mf)->get_wid();
++          unsigned cta = m_core[cid]->resident_cta_id(wid);
++          if (accepted && first_core == cid && first_cta == cta) break;
++          first_core = cid;
++          first_cta = cta;
++        }
+         m_response_fifo.pop_front();
+         m_core[cid]->accept_tma_response(mf);
+         accepted++;
+diff --git a/src/gpgpu-sim/shader.h b/src/gpgpu-sim/shader.h
+index 1a4e893794418060b6f970128a3a215d20278d63..991d5ab269205189d46f74fb452d107c0da73a06 100644
+--- a/src/gpgpu-sim/shader.h
++++ b/src/gpgpu-sim/shader.h
+@@ -1427,12 +1427,20 @@ class cp_async_fu : public pipelined_simd_unit {
+   cp_async_fu(register_set *result_port, const shader_core_config *config,
+               shader_core_ctx *core, unsigned issue_reg_id);
+   virtual bool can_issue(const warp_inst_t &inst) const {
+-    if (inst.op != ASYNC_COPY_OP) return false;
+-    return pipelined_simd_unit::can_issue(inst);
++    return inst.op == ASYNC_COPY_OP && !m_bank_stall &&
++           pipelined_simd_unit::can_issue(inst);
+   }
+   virtual void active_lanes_in_pipeline();
+   virtual void issue(register_set &source_reg);
+   bool is_issue_partitioned();
++  void cycle() override {
++    pipelined_simd_unit::cycle();
++    if (m_bank_stall) --m_bank_stall;
++  }
++
++ private:
++  unsigned m_bank_stall = 0;
++  unsigned m_bank_fraction = 0;
+ };
+ 
+ class tensormap_fu : public pipelined_simd_unit {
+@@ -1964,6 +1972,19 @@ class shader_core_config : public core_config {
+   unsigned int gpgpu_cp_async_max_inflight;
+   unsigned int gpgpu_cp_async_request_width;
+   unsigned int gpgpu_cp_async_response_width;
++  unsigned int gpgpu_cp_async_response_bytes;
++  unsigned int gpgpu_cp_async_slice_pct;
++  unsigned int gpgpu_cp_async_split_quarters;
++  unsigned int gpgpu_cp_async_reuse_ticks;
++  unsigned int gpgpu_cp_async_burst_bytes;
++  unsigned int gpgpu_cp_async_bank_quarters;
++  unsigned int gpgpu_cp_async_write_latency;
++  unsigned int gpgpu_cp_async_warp_interval;
++  unsigned int gpgpu_cp_async_warp_bytes;
++  unsigned int gpgpu_cp_async_window_bytes;
++  unsigned int gpgpu_cp_async_write_rate;
++  unsigned int gpgpu_cp_async_extra_lane_period;
++  bool gpgpu_cp_async_distinct_cta;
+   unsigned int gpgpu_cp_async_request_granularity;
+   unsigned int gpgpu_cp_async_idealized_memory;
+   unsigned int gpgpu_cp_async_wait_release_latency;
+@@ -2477,6 +2498,9 @@ class shader_core_ctx : public core_t {
+ 
+   // Get logical CTA ID and logical Warp ID from hardware warp ID
+   int get_logical_cta_id(unsigned warp_id) const;
++  unsigned resident_cta_id(unsigned warp_id) const {
++    return m_warp[warp_id]->get_cta_id();
++  }
+   int get_cta_warp_id(unsigned warp_id) const;
+ 
+   // used by functional simulation:
+diff --git a/src/stream_manager.cc b/src/stream_manager.cc
+index bb95bb11e0307cb9e908bdf79316eab51c52307a..8e739a72d623edb79fd45bf345126f2117a6c838 100644
+--- a/src/stream_manager.cc
++++ b/src/stream_manager.cc
+@@ -192,7 +192,7 @@ bool stream_operation::do_operation(gpgpu_sim *gpu) {
+     case stream_event: {
+       printf("event update\n");
+       time_t wallclock = time((time_t *)NULL);
+-      m_event->update(gpu->gpu_tot_sim_cycle, wallclock);
++      m_event->update(gpu->gpu_tot_sim_cycle + gpu->gpu_sim_cycle, wallclock);
+       m_stream->record_next_done();
+     } break;
+     case stream_wait_event:
+diff --git a/src/stream_manager.h b/src/stream_manager.h
+index c1b76d0b991b7def3493f2ea9d962d90b4b867b7..9598f5cbcc81b4950e40cf37e2b258b991120922 100644
+--- a/src/stream_manager.h
++++ b/src/stream_manager.h
+@@ -30,6 +30,7 @@
+ #define STREAM_MANAGER_H_INCLUDED
+ 
+ #include <pthread.h>
++#include <atomic>
+ #include <time.h>
+ #include <list>
+ #include "abstract_hardware_model.h"
+@@ -55,12 +56,14 @@ struct CUevent_st {
+     m_issued = 0;
+     m_done = false;
+   }
+-  void update(double cycle, time_t clk) {
+-    m_updates++;
++  void update(unsigned long long cycle, time_t clk) {
+     m_wallclock = clk;
+     m_gpu_tot_sim_cycle = cycle;
+     m_done = true;
++    // Publish the timestamp before the host observes completion.
++    ++m_updates;
+   }
++  unsigned long long cycle() const { return m_gpu_tot_sim_cycle; }
+   // void set_done() { assert(!m_done); m_done=true; }
+   int get_uid() const { return m_uid; }
+   unsigned num_updates() const { return m_updates; }
+@@ -73,10 +76,10 @@ struct CUevent_st {
+   int m_uid;
+   bool m_blocking;
+   bool m_done;
+-  unsigned int m_updates;
+-  unsigned int m_issued;
++  std::atomic<unsigned> m_updates;
++  std::atomic<unsigned> m_issued;
+   time_t m_wallclock;
+-  double m_gpu_tot_sim_cycle;
++  unsigned long long m_gpu_tot_sim_cycle;
+ 
+   static int m_next_event_uid;
+ };

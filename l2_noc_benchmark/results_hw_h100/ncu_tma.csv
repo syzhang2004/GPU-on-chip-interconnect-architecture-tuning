@@ -1,0 +1,5 @@
+==PROF== Connected to process 2868 (/root/l2_noc_benchmark/l2_noc_bench_hw)
+DEVICE_JSON:{"name":"NVIDIA H100 80GB HBM3","sm_count":132,"l2_bytes":52428800,"clock_khz":1980000,"mem_clock_khz":2619000,"bus_width_bits":5120,"cc_major":9,"cc_minor":0}
+==ERROR== ERR_NVGPUCTRPERM - The user does not have permission to access NVIDIA GPU Performance Counters on the target device 0. For instructions on enabling permissions and to get more information see https://developer.nvidia.com/ERR_NVGPUCTRPERM
+BENCH_JSON:{"case":"l2_tma_read","mode":"hw","blocks":528,"threads":32,"working_set_bytes":16777216,"total_bytes":553648128,"median_ms":1.177376,"bw_gbps":470.24,"bw_tbps":0.4702,"checksum":524722176}
+==PROF== Disconnected from process 2868

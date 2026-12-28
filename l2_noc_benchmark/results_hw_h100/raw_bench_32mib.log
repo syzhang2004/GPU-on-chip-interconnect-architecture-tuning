@@ -1,0 +1,6 @@
+DEVICE_JSON:{"name":"NVIDIA H100 80GB HBM3","sm_count":132,"l2_bytes":52428800,"clock_khz":1980000,"mem_clock_khz":2619000,"bus_width_bits":5120,"cc_major":9,"cc_minor":0}
+BENCH_JSON:{"case":"l2_ldg_read","mode":"hw","blocks":528,"threads":256,"working_set_bytes":33554432,"total_bytes":2214592512,"median_ms":0.289760,"bw_gbps":7642.85,"bw_tbps":7.6429,"checksum":1507953664}
+DEVICE_JSON:{"name":"NVIDIA H100 80GB HBM3","sm_count":132,"l2_bytes":52428800,"clock_khz":1980000,"mem_clock_khz":2619000,"bus_width_bits":5120,"cc_major":9,"cc_minor":0}
+BENCH_JSON:{"case":"l2_cpasync_read","mode":"hw","blocks":528,"threads":128,"working_set_bytes":33554432,"total_bytes":553648128,"median_ms":0.079008,"bw_gbps":7007.49,"bw_tbps":7.0075,"checksum":2312210559}
+DEVICE_JSON:{"name":"NVIDIA H100 80GB HBM3","sm_count":132,"l2_bytes":52428800,"clock_khz":1980000,"mem_clock_khz":2619000,"bus_width_bits":5120,"cc_major":9,"cc_minor":0}
+BENCH_JSON:{"case":"l2_tma_read","mode":"hw","blocks":528,"threads":32,"working_set_bytes":33554432,"total_bytes":553648128,"median_ms":0.079456,"bw_gbps":6967.98,"bw_tbps":6.9680,"checksum":2077663232}

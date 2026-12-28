@@ -1,0 +1,13 @@
+type,m_size,framework,Qwen3.8-27B,Qwen4-35B-A3B,Qwen3-14B,Qwen3-235B-A22B,Qwen2.5-72B,DeepSeek-R1,DeepSeek-V3.2,Llama-3.1-70B,Gemma-3-27B,Mistral-7B-v0.3,gpt-oss-20b,gpt-oss-120b
+dense,32,triton,84.35,null,84.35,null,94.36,null,null,94.75,93.67,88.65,null,null
+dense,32,cutlass,90.27,null,90.27,null,91.50,null,null,92.33,89.84,87.17,null,null
+dense,128,triton,292.28,null,292.28,null,365.94,null,null,343.91,309.83,338.53,null,null
+dense,128,cutlass,308.37,null,308.37,null,359.29,null,null,364.21,347.14,321.94,null,null
+dense,512,triton,728.45,null,728.45,null,907.20,null,null,881.94,753.09,737.44,null,null
+dense,512,cutlass,619.59,null,619.59,null,914.54,null,null,888.56,769.89,737.34,null,null
+MoE,8,triton,null,7.74,null,24.88,null,20.13,20.13,null,null,null,26.94,26.94
+MoE,8,cutlass,null,6.67,null,28.34,null,16.68,16.68,null,null,null,30.39,30.39
+MoE,32,triton,null,27.88,null,86.12,null,79.69,79.69,null,null,null,103.12,103.12
+MoE,32,cutlass,null,23.78,null,94.35,null,60.99,60.99,null,null,null,97.60,97.60
+MoE,128,triton,null,94.87,null,275.54,null,310.37,310.37,null,null,null,322.93,322.93
+MoE,128,cutlass,null,76.42,null,186.43,null,300.90,300.90,null,null,null,298.43,298.43

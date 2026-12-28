@@ -1,0 +1,11 @@
+DEVICE_JSON:{"name":"NVIDIA H100 80GB HBM3","sm_count":132,"l2_bytes":52428800,"clock_khz":1980000,"mem_clock_khz":2619000,"bus_width_bits":5120,"cc_major":9,"cc_minor":0}
+BENCH_JSON:{"case":"l2_ldg_read","mode":"hw","blocks":264,"threads":256,"working_set_bytes":2097152,"total_bytes":1107296256,"median_ms":0.139904,"bw_gbps":7914.69,"bw_tbps":7.9147,"checksum":1225362432}
+BENCH_JSON:{"case":"l2_ldg_write","mode":"hw","blocks":264,"threads":256,"working_set_bytes":2097152,"total_bytes":1107296256,"median_ms":0.293216,"bw_gbps":3776.38,"bw_tbps":3.7764,"checksum":0}
+BENCH_JSON:{"case":"l2_ldg_rw","mode":"hw","blocks":264,"threads":256,"working_set_bytes":2097152,"total_bytes":1107296256,"median_ms":0.220512,"bw_gbps":5021.48,"bw_tbps":5.0215,"checksum":1902346128}
+BENCH_JSON:{"case":"l2_cpasync_read","mode":"hw","blocks":264,"threads":128,"working_set_bytes":2097152,"total_bytes":276824064,"median_ms":0.043168,"bw_gbps":6412.71,"bw_tbps":6.4127,"checksum":33924}
+BENCH_JSON:{"case":"l2_tma_read","mode":"hw","blocks":264,"threads":32,"working_set_bytes":2097152,"total_bytes":276824064,"median_ms":0.033184,"bw_gbps":8342.09,"bw_tbps":8.3421,"checksum":255}
+BENCH_JSON:{"case":"l2_tma_reuse","mode":"hw","blocks":264,"threads":32,"working_set_bytes":1048576,"total_bytes":276824064,"median_ms":0.027776,"bw_gbps":9966.30,"bw_tbps":9.9663,"checksum":71680}
+BENCH_JSON:{"case":"noc_broadcast_read","mode":"hw","blocks":264,"threads":256,"working_set_bytes":262144,"total_bytes":1107296256,"median_ms":0.109152,"bw_gbps":10144.54,"bw_tbps":10.1445,"checksum":3805613824}
+BENCH_JSON:{"case":"noc_strided_read","mode":"hw","blocks":264,"threads":256,"working_set_bytes":2097152,"total_bytes":1107296256,"median_ms":0.110400,"bw_gbps":10029.86,"bw_tbps":10.0299,"checksum":3819371732}
+BENCH_JSON:{"case":"hbm_cold_read","mode":"hw","blocks":2112,"threads":256,"working_set_bytes":268435456,"total_bytes":207618048,"median_ms":0.075392,"bw_gbps":2753.85,"bw_tbps":2.7538,"checksum":1932093768}
+CLOCK_JSON:{"cycles":5800336,"median_ms":2.936864,"est_sm_mhz":1975.01}
